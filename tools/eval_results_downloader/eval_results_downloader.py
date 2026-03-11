@@ -25,6 +25,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # Add project root to path so we can import from lib/
@@ -379,36 +380,136 @@ class EvalResultsDownloader:
         return comparison
 
 
+def save_as_json(data: Dict[str, Any], output_path: str) -> None:
+    """Save results data to a JSON file.
+
+    Creates parent directories if they don't exist. Writes with
+    indent=2 and UTF-8 encoding.
+
+    Args:
+        data: The results data dict to save.
+        output_path: Destination file path.
+    """
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+    size = format_size(path.stat().st_size)
+    print(f"✅ Results saved to {path.absolute()}")
+    print(f"   Size: {size}")
+
+
+def save_as_csv(data: Dict[str, Any], output_path: str) -> None:
+    """Save results data to a CSV file.
+
+    Flattens each result into a row with columns: evaluation_name,
+    evaluation_display_name, status, turn_count, expected_tool,
+    actual_tool, metrics_summary. Complex nested fields are
+    JSON-serialized.
+
+    Args:
+        data: The results data dict (output of download_run_results).
+        output_path: Destination CSV file path.
+    """
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fieldnames = [
+        'evaluation_name',
+        'evaluation_display_name',
+        'status',
+        'turn_count',
+        'expected_tool',
+        'actual_tool',
+        'metrics_summary',
+    ]
+
+    rows = []
+    for result in data.get('results', []):
+        expected = result.get('expected', {})
+        actual = result.get('actual', {})
+        conversation = result.get('conversation', [])
+
+        # Extract tool references, JSON-serialize if complex
+        expected_tool = expected.get('tool', expected.get('toolName', ''))
+        if isinstance(expected_tool, (dict, list)):
+            expected_tool = json.dumps(expected_tool, ensure_ascii=False)
+
+        actual_tool = actual.get('tool', actual.get('toolName', ''))
+        if isinstance(actual_tool, (dict, list)):
+            actual_tool = json.dumps(actual_tool, ensure_ascii=False)
+
+        metrics = result.get('metrics', {})
+        metrics_summary = json.dumps(metrics, ensure_ascii=False) if metrics else ''
+
+        rows.append({
+            'evaluation_name': result.get('evaluation_name', ''),
+            'evaluation_display_name': result.get('evaluation_display_name', ''),
+            'status': result.get('status', ''),
+            'turn_count': len(conversation) if isinstance(conversation, list) else 0,
+            'expected_tool': expected_tool,
+            'actual_tool': actual_tool,
+            'metrics_summary': metrics_summary,
+        })
+
+    with open(path, 'w', encoding='utf-8', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"✅ Results saved to {path.absolute()}")
+    print(f"   Rows: {len(rows)}")
+
+
+def upload_to_gcs(data: Dict[str, Any], gcs_manager: GCSManager,
+                  app_id: str, run_id: str) -> None:
+    """Upload results data to Google Cloud Storage.
+
+    Uploads to the path eval-results/{app_id}/{run_id}_{timestamp}.json.
+
+    Args:
+        data: The results data dict to upload.
+        gcs_manager: An initialized GCSManager instance.
+        app_id: The GECX application ID.
+        run_id: The evaluation run ID.
+    """
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    filename = f"{run_id}_{timestamp}.json"
+    blob_name = GCSManager.get_gcs_path(f"eval-results/{app_id}", filename)
+
+    blob = gcs_manager.bucket.blob(blob_name)
+    blob.upload_from_string(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        content_type='application/json',
+    )
+
+    gs_uri = f"gs://{gcs_manager.bucket.name}/{blob_name}"
+    print(f"✅ Results uploaded to GCS")
+    print(f"   URI: {gs_uri}")
+
+
 def main():
     """CLI entry point for the evaluation results downloader."""
     parser = argparse.ArgumentParser(
-        description='GECX Evaluation Results Downloader',
+        description='Download GECX Evaluation Execution Results',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   # List recent runs
-  python3 eval_results_downloader.py list-runs --project my-project --location us-central1 --app my-app
+  python3 eval_results_downloader.py list-runs --project P --location L --app A
 
-  # List only completed runs
-  python3 eval_results_downloader.py list-runs --project my-project --location us-central1 --app my-app --status SUCCEEDED
+  # Download latest results
+  python3 eval_results_downloader.py download-latest --project P --location L --app A
 
-  # Download results for a specific run
-  python3 eval_results_downloader.py download --project my-project --location us-central1 --app my-app --run projects/P/locations/L/apps/A/evaluationRuns/R
+  # Download specific run as CSV
+  python3 eval_results_downloader.py download-results --project P --location L --app A \\
+    --run-id RUN_ID --format csv --output results.csv
 
-  # Download latest completed run results
-  python3 eval_results_downloader.py download --project my-project --location us-central1 --app my-app --latest
-
-  # Download with conversation turns included
-  python3 eval_results_downloader.py download --project my-project --location us-central1 --app my-app --latest --include-conversations
-
-  # Save results to file
-  python3 eval_results_downloader.py download --project my-project --location us-central1 --app my-app --latest --output results.json
-
-  # Upload results to GCS
-  python3 eval_results_downloader.py download --project my-project --location us-central1 --app my-app --latest --bucket my-bucket
-
-  # Compare two result files
-  python3 eval_results_downloader.py compare --file-a results_v1.json --file-b results_v2.json
+  # Compare two runs
+  python3 eval_results_downloader.py compare-runs --project P --location L --app A \\
+    --run-id-1 RUN_A --run-id-2 RUN_B
         """
     )
 
@@ -420,30 +521,54 @@ Examples:
     list_parser.add_argument('--location', required=True, help='GCP Location')
     list_parser.add_argument('--app', required=True, help='App ID')
     list_parser.add_argument('--limit', type=int, default=20, help='Max runs to display (default: 20)')
-    list_parser.add_argument('--status', help='Filter by status (e.g. SUCCEEDED, RUNNING)')
+    list_parser.add_argument('--status', choices=['COMPLETED', 'RUNNING', 'FAILED'],
+                             help='Filter by run status')
     list_parser.add_argument('--credentials', help='Path to service account JSON key file')
 
-    # download command
-    dl_parser = subparsers.add_parser('download', help='Download evaluation run results')
+    # get-run command
+    get_parser = subparsers.add_parser('get-run', help='Get details for a specific evaluation run')
+    get_parser.add_argument('--project', required=True, help='GCP Project ID')
+    get_parser.add_argument('--location', required=True, help='GCP Location')
+    get_parser.add_argument('--app', required=True, help='App ID')
+    get_parser.add_argument('--run-id', required=True, help='Evaluation run ID')
+    get_parser.add_argument('--credentials', help='Path to service account JSON key file')
+
+    # download-results command
+    dl_parser = subparsers.add_parser('download-results', help='Download results for a specific run')
     dl_parser.add_argument('--project', required=True, help='GCP Project ID')
     dl_parser.add_argument('--location', required=True, help='GCP Location')
     dl_parser.add_argument('--app', required=True, help='App ID')
-
-    run_group = dl_parser.add_mutually_exclusive_group(required=True)
-    run_group.add_argument('--run', help='Full resource name of the evaluation run')
-    run_group.add_argument('--latest', action='store_true', help='Use the latest completed run')
-
+    dl_parser.add_argument('--run-id', required=True, help='Evaluation run ID')
+    dl_parser.add_argument('--format', choices=['json', 'csv'], default='json',
+                           help='Output format (default: json)')
+    dl_parser.add_argument('--output', help='Output file path (default: results_{run_id}.{format})')
+    dl_parser.add_argument('--bucket', help='GCS bucket for uploading results')
     dl_parser.add_argument('--include-conversations', action='store_true',
                            help='Include conversation turns in output')
-    dl_parser.add_argument('--output', help='Save results to local JSON file')
-    dl_parser.add_argument('--bucket', help='Upload results to GCS bucket')
     dl_parser.add_argument('--credentials', help='Path to service account JSON key file')
 
-    # compare command
-    cmp_parser = subparsers.add_parser('compare', help='Compare two result sets')
-    cmp_parser.add_argument('--file-a', required=True, help='Path to first results JSON')
-    cmp_parser.add_argument('--file-b', required=True, help='Path to second results JSON')
+    # download-latest command
+    latest_parser = subparsers.add_parser('download-latest', help='Download results from the latest completed run')
+    latest_parser.add_argument('--project', required=True, help='GCP Project ID')
+    latest_parser.add_argument('--location', required=True, help='GCP Location')
+    latest_parser.add_argument('--app', required=True, help='App ID')
+    latest_parser.add_argument('--format', choices=['json', 'csv'], default='json',
+                               help='Output format (default: json)')
+    latest_parser.add_argument('--output', help='Output file path (default: results_{run_id}.{format})')
+    latest_parser.add_argument('--bucket', help='GCS bucket for uploading results')
+    latest_parser.add_argument('--include-conversations', action='store_true',
+                               help='Include conversation turns in output')
+    latest_parser.add_argument('--credentials', help='Path to service account JSON key file')
+
+    # compare-runs command
+    cmp_parser = subparsers.add_parser('compare-runs', help='Compare results between two evaluation runs')
+    cmp_parser.add_argument('--project', required=True, help='GCP Project ID')
+    cmp_parser.add_argument('--location', required=True, help='GCP Location')
+    cmp_parser.add_argument('--app', required=True, help='App ID')
+    cmp_parser.add_argument('--run-id-1', required=True, help='First evaluation run ID')
+    cmp_parser.add_argument('--run-id-2', required=True, help='Second evaluation run ID')
     cmp_parser.add_argument('--output', help='Save comparison to JSON file')
+    cmp_parser.add_argument('--credentials', help='Path to service account JSON key file')
 
     args = parser.parse_args()
 
@@ -463,21 +588,17 @@ Examples:
                 status_filter=args.status,
             )
 
-        elif args.command == 'download':
+        elif args.command == 'get-run':
+            client = GECXClient(credentials_path=args.credentials)
+            downloader = EvalResultsDownloader(client)
+            run_name = build_parent(args.project, args.location, args.app) + f"/evaluationRuns/{args.run_id}"
+            downloader.get_run_detail(run_name)
+
+        elif args.command == 'download-results':
             client = GECXClient(credentials_path=args.credentials)
             downloader = EvalResultsDownloader(client)
 
-            # Determine which run to download
-            if args.latest:
-                print("Looking for latest completed run...")
-                run = downloader.get_latest_completed_run(args.project, args.location, args.app)
-                if not run:
-                    print("❌ No completed evaluation runs found.")
-                    sys.exit(1)
-                run_name = run['name']
-                print(f"Found: {run_name}")
-            else:
-                run_name = args.run
+            run_name = build_parent(args.project, args.location, args.app) + f"/evaluationRuns/{args.run_id}"
 
             results = downloader.download_run_results(
                 project=args.project,
@@ -487,36 +608,84 @@ Examples:
                 include_conversations=args.include_conversations,
             )
 
-            # Save to local file
-            if args.output:
-                with open(args.output, 'w', encoding='utf-8') as f:
-                    json.dump(results, f, indent=2, ensure_ascii=False)
-                print(f"✅ Results saved to {args.output}")
-                print(f"   Size: {format_size(os.path.getsize(args.output))}")
+            # Determine output path
+            output_path = args.output or f"results_{args.run_id}.{args.format}"
 
-            # Upload to GCS
+            # Save in requested format
+            if args.format == 'csv':
+                save_as_csv(results, output_path)
+            else:
+                save_as_json(results, output_path)
+
+            # Upload to GCS if requested
             if args.bucket:
                 gcs = GCSManager(args.bucket, args.credentials)
-                blob_name, gs_uri = gcs.upload_export(
-                    f"eval-results/{args.app}", results
-                )
-                print(f"✅ Results uploaded to GCS")
-                print(f"   URI: {gs_uri}")
+                upload_to_gcs(results, gcs, args.app, args.run_id)
 
-        elif args.command == 'compare':
-            with open(args.file_a, 'r', encoding='utf-8') as f:
-                results_a = json.load(f)
-            with open(args.file_b, 'r', encoding='utf-8') as f:
-                results_b = json.load(f)
+        elif args.command == 'download-latest':
+            client = GECXClient(credentials_path=args.credentials)
+            downloader = EvalResultsDownloader(client)
 
-            # No client needed for comparison
-            downloader = EvalResultsDownloader.__new__(EvalResultsDownloader)
+            print("Looking for latest completed run...")
+            run = downloader.get_latest_completed_run(args.project, args.location, args.app)
+            if not run:
+                print("❌ No completed evaluation runs found.")
+                sys.exit(1)
+
+            run_name = run['name']
+            run_id = run_name.split('/')[-1]
+            print(f"Found: {run_name}")
+
+            results = downloader.download_run_results(
+                project=args.project,
+                location=args.location,
+                app=args.app,
+                run_name=run_name,
+                include_conversations=args.include_conversations,
+            )
+
+            # Determine output path
+            output_path = args.output or f"results_{run_id}.{args.format}"
+
+            # Save in requested format
+            if args.format == 'csv':
+                save_as_csv(results, output_path)
+            else:
+                save_as_json(results, output_path)
+
+            # Upload to GCS if requested
+            if args.bucket:
+                gcs = GCSManager(args.bucket, args.credentials)
+                upload_to_gcs(results, gcs, args.app, run_id)
+
+        elif args.command == 'compare-runs':
+            client = GECXClient(credentials_path=args.credentials)
+            downloader = EvalResultsDownloader(client)
+
+            parent = build_parent(args.project, args.location, args.app)
+            run_name_1 = f"{parent}/evaluationRuns/{args.run_id_1}"
+            run_name_2 = f"{parent}/evaluationRuns/{args.run_id_2}"
+
+            print(f"Downloading results for run 1: {args.run_id_1}")
+            results_a = downloader.download_run_results(
+                project=args.project,
+                location=args.location,
+                app=args.app,
+                run_name=run_name_1,
+            )
+
+            print(f"\nDownloading results for run 2: {args.run_id_2}")
+            results_b = downloader.download_run_results(
+                project=args.project,
+                location=args.location,
+                app=args.app,
+                run_name=run_name_2,
+            )
+
             comparison = downloader.compare_runs(results_a, results_b)
 
             if args.output:
-                with open(args.output, 'w', encoding='utf-8') as f:
-                    json.dump(comparison, f, indent=2, ensure_ascii=False)
-                print(f"✅ Comparison saved to {args.output}")
+                save_as_json(comparison, args.output)
 
     except Exception as e:
         print(f"\n❌ Error: {e}", file=sys.stderr)
