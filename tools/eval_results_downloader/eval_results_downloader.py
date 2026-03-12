@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from lib.gecx_client import GECXClient
 from lib.gcs_manager import GCSManager
+from lib.sheets_manager import GoogleSheetsManager
 from lib.utils import (
     build_parent,
     format_size,
@@ -510,6 +511,18 @@ Examples:
   # Compare two runs
   python3 eval_results_downloader.py compare-runs --project P --location L --app A \\
     --run-id-1 RUN_A --run-id-2 RUN_B
+
+  # Download and update Google Sheet
+  python3 eval_results_downloader.py download-latest \\
+    --project P --location L --app A \\
+    --spreadsheet-id 1_ZWzJcB7_VUbxvll7dTcGs1yWyNwAgYKgypVDDmlXj4 \\
+    --output results.json
+
+  # Download specific run and push to sheet + JSON
+  python3 eval_results_downloader.py download-results \\
+    --project P --location L --app A --run-id RUN_ID \\
+    --spreadsheet-id 1_ZWzJcB7_VUbxvll7dTcGs1yWyNwAgYKgypVDDmlXj4 \\
+    --format json --output results.json
         """
     )
 
@@ -545,6 +558,11 @@ Examples:
     dl_parser.add_argument('--bucket', help='GCS bucket for uploading results')
     dl_parser.add_argument('--include-conversations', action='store_true',
                            help='Include conversation turns in output')
+    dl_parser.add_argument('--spreadsheet-id', help='Google Sheet ID (part between /d/ and /edit in URL)')
+    dl_parser.add_argument('--sheet-name', default='Golden_Test_Cases',
+                           help='Master sheet tab name (default: Golden_Test_Cases)')
+    dl_parser.add_argument('--run-results-tab', default='Run_Results',
+                           help='Run results tab name (default: Run_Results)')
     dl_parser.add_argument('--credentials', help='Path to service account JSON key file')
 
     # download-latest command
@@ -558,6 +576,11 @@ Examples:
     latest_parser.add_argument('--bucket', help='GCS bucket for uploading results')
     latest_parser.add_argument('--include-conversations', action='store_true',
                                help='Include conversation turns in output')
+    latest_parser.add_argument('--spreadsheet-id', help='Google Sheet ID (part between /d/ and /edit in URL)')
+    latest_parser.add_argument('--sheet-name', default='Golden_Test_Cases',
+                               help='Master sheet tab name (default: Golden_Test_Cases)')
+    latest_parser.add_argument('--run-results-tab', default='Run_Results',
+                               help='Run results tab name (default: Run_Results)')
     latest_parser.add_argument('--credentials', help='Path to service account JSON key file')
 
     # compare-runs command
@@ -622,6 +645,33 @@ Examples:
                 gcs = GCSManager(args.bucket, args.credentials)
                 upload_to_gcs(results, gcs, args.app, args.run_id)
 
+            # Update Google Sheet if requested
+            if args.spreadsheet_id:
+                print('\nUpdating Google Sheet...')
+                sheets = GoogleSheetsManager(
+                    spreadsheet_id=args.spreadsheet_id,
+                    credentials_path=args.credentials,
+                )
+
+                # Ensure Run_Results tab has headers
+                try:
+                    sheets.ensure_run_results_headers(args.run_results_tab)
+                except Exception as e:
+                    print(f'Note: Could not check Run_Results headers: {e}')
+                    print('Make sure the Run_Results tab exists in your sheet.')
+
+                # Update master sheet (Last Run Date, Status, Notes)
+                print(f'Updating master sheet ({args.sheet_name})...')
+                sheets.update_master_sheet_from_results(
+                    results, sheet_name=args.sheet_name)
+
+                # Append detailed results to Run_Results tab
+                print(f'Appending results to {args.run_results_tab}...')
+                sheets.append_run_results(
+                    results, sheet_name=args.run_results_tab)
+
+                print('\u2705 Google Sheet updated successfully!')
+
         elif args.command == 'download-latest':
             client = GECXClient(credentials_path=args.credentials)
             downloader = EvalResultsDownloader(client)
@@ -657,6 +707,33 @@ Examples:
             if args.bucket:
                 gcs = GCSManager(args.bucket, args.credentials)
                 upload_to_gcs(results, gcs, args.app, run_id)
+
+            # Update Google Sheet if requested
+            if args.spreadsheet_id:
+                print('\nUpdating Google Sheet...')
+                sheets = GoogleSheetsManager(
+                    spreadsheet_id=args.spreadsheet_id,
+                    credentials_path=args.credentials,
+                )
+
+                # Ensure Run_Results tab has headers
+                try:
+                    sheets.ensure_run_results_headers(args.run_results_tab)
+                except Exception as e:
+                    print(f'Note: Could not check Run_Results headers: {e}')
+                    print('Make sure the Run_Results tab exists in your sheet.')
+
+                # Update master sheet (Last Run Date, Status, Notes)
+                print(f'Updating master sheet ({args.sheet_name})...')
+                sheets.update_master_sheet_from_results(
+                    results, sheet_name=args.sheet_name)
+
+                # Append detailed results to Run_Results tab
+                print(f'Appending results to {args.run_results_tab}...')
+                sheets.append_run_results(
+                    results, sheet_name=args.run_results_tab)
+
+                print('\u2705 Google Sheet updated successfully!')
 
         elif args.command == 'compare-runs':
             client = GECXClient(credentials_path=args.credentials)
