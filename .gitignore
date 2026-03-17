@@ -4,3 +4,5 @@ __pycache__/
 .env
 *.json
 !examples/*.json
+tests/TEST_RESULTS.md
+.coverage
